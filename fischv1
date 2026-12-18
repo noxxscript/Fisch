@@ -1,0 +1,695 @@
+-- Auto Fish + Auto 2x + Auto Start Training (satu script, satu UI)
+-- Stop: getgenv().AutoFish = false | Cleanup: getgenv().AutoFishCleanup()
+
+local DEFAULT_CONFIG = {
+	-- Fishing
+	SPEED = "Turbo",                   -- "Normal" / "Cepat" / "Turbo"
+	AUTO_TP = true,
+	SPOT = Vector3.new(-121, 90, 39),
+	DRIFT_LIMIT = 6,
+	MAX_RETRIES = 2,
+	CLAIM_TIMEOUT = 8,
+	CLAIM_ATTEMPTS = 3,        -- berapa kali claim diulang bila belum terkonfirmasi
+	VERIFY_WINDOW = 1.0,       -- detik menunggu bukti ikan masuk (inventori/leaderstats)
+	COUNT_UNVERIFIED = false,  -- true = hitung klaim terkirim walau tak bisa diverifikasi
+	ANTI_AFK = true,
+	AUTO_START = true,         -- auto fish langsung jalan saat script dieksekusi
+	-- Training
+	AUTO_DOUBLE = true,            -- otomatis klik tombol 2x saat muncul
+	DOUBLE_DELAY = 0.12,           -- jeda sebelum klik 2x (detik)
+	-- Umum
+	DEBUG = false,
+}
+
+local SPEEDS = {
+	Normal = { ChargeDelay = 0.8,  CastEndDelay = 0.3,  WaitForBite = 5.0, ClaimDelay = 0.5, CycleCooldown = 1.2,  CallGap = 0.12 },
+	Cepat  = { ChargeDelay = 0.3,  CastEndDelay = 0.1,  WaitForBite = 2.5, ClaimDelay = 0.2, CycleCooldown = 0.5,  CallGap = 0.08 },
+	Turbo  = { ChargeDelay = 0.1,  CastEndDelay = 0.05, WaitForBite = 1.2, ClaimDelay = 0.1, CycleCooldown = 0.25, CallGap = 0.05 },
+}
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+
+local VirtualUser = nil
+pcall(function()
+	VirtualUser = game:GetService("VirtualUser")
+end)
+
+local player = Players.LocalPlayer
+local env = (type(getgenv) == "function" and getgenv()) or _G
+
+if type(env.AutoFishCleanup) == "function" then
+	pcall(env.AutoFishCleanup)
+end
+
+env.AutoFishRun = (env.AutoFishRun or 0) + 1
+local runId = env.AutoFishRun
+
+local CFG_STATE = {}
+for k, v in pairs(DEFAULT_CONFIG) do
+	CFG_STATE[k] = v
+end
+
+local stats = {
+	catches = 0, sent = 0, misses = 0, unverified = 0, mode = "Menunggu",
+	doubles = 0, method = "-",
+}
+local connections = {}
+local isRunning = false
+local cleaned = false
+local uiRefs = {}
+
+local function log(...)
+	if CFG_STATE.DEBUG then print("[AutoFish]", ...) end
+end
+
+local function getSpeedProfile()
+	return SPEEDS[CFG_STATE.SPEED] or SPEEDS.Turbo
+end
+
+local function alive()
+	return (not cleaned) and env.AutoFishRun == runId
+end
+
+local function active()
+	return isRunning and (env.AutoFish == true) and alive()
+end
+
+local function resolve(path)
+	local cur = RS
+	for _, name in ipairs(path) do
+		if not cur then return nil end
+		cur = cur:FindFirstChild(name) or cur:WaitForChild(name, 2)
+	end
+	return cur
+end
+
+local R = {
+	Begin  = resolve({ "Remotes", "CastBegin" }),
+	Player = resolve({ "Remotes", "PlayerCast" }),
+	Cast   = resolve({ "Remotes", "Cast" }),
+	End    = resolve({ "Remotes", "CastEnd" }),
+	Claim  = resolve({ "Model", "Remotes", "ClaimCatch", "Cast", "Cast" }),
+}
+
+local function refreshToggleUI()
+	local on = active()
+	if uiRefs.ToggleBtn then
+		uiRefs.ToggleBtn.Text = on and "AUTO FISH : ON" or "AUTO FISH : OFF"
+		uiRefs.ToggleBtn.BackgroundColor3 = on and Color3.fromRGB(16, 185, 129) or Color3.fromRGB(71, 85, 105)
+	end
+	if uiRefs.StatusDot then
+		uiRefs.StatusDot.BackgroundColor3 = on and Color3.fromRGB(34, 197, 94) or Color3.fromRGB(148, 163, 184)
+	end
+end
+
+local function getHRP()
+	local c = player.Character
+	return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function respawn()
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Health > 0 then
+		hum.Health = 0
+	elseif char then
+		pcall(function() char:BreakJoints() end)
+	end
+end
+
+local function isTraining()
+	local c = player.Character
+	return c and c:GetAttribute("Training") == true
+end
+
+local function teleport(force)
+	local hrp = getHRP()
+	if not hrp then return false end
+	if not force and (hrp.Position - CFG_STATE.SPOT).Magnitude <= CFG_STATE.DRIFT_LIMIT then
+		return true
+	end
+	local rot = hrp.CFrame - hrp.CFrame.Position
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	hrp.CFrame = CFrame.new(CFG_STATE.SPOT) * rot
+	return true
+end
+
+local lastCallAt = 0
+local function callRemote(remote)
+	if not remote then return false, nil end
+	local cfg = getSpeedProfile()
+	for _ = 1, CFG_STATE.MAX_RETRIES + 1 do
+		local gap = os.clock() - lastCallAt
+		if gap < cfg.CallGap then task.wait(cfg.CallGap - gap) end
+		lastCallAt = os.clock()
+
+		local ok, res = pcall(function()
+			if remote:IsA("RemoteFunction") then
+				return remote:InvokeServer()
+			else
+				remote:FireServer()
+				return nil
+			end
+		end)
+		if ok then return true, res end
+		task.wait(0.2)
+	end
+	return false, nil
+end
+
+-- ===== Verifikasi tangkapan =====
+-- Hasil tangkapan hanya dihitung bila server benar-benar mengonfirmasi:
+--  1) RemoteFunction mengembalikan nilai truthy, ATAU
+--  2) Inventori / leaderstats / Backpack bertambah setelah claim.
+local WATCH_NAMES = {
+	leaderstats = true, Inventory = true, Fish = true, Fishes = true, Bag = true,
+	Data = true, Stats = true, Catches = true, Backpack = true,
+}
+
+local function snapshot()
+	local s = { vals = {}, counts = {} }
+	for _, child in ipairs(player:GetChildren()) do
+		if WATCH_NAMES[child.Name] or child:IsA("Backpack") then
+			local desc = child:GetDescendants()
+			s.counts[child] = #desc
+			for _, d in ipairs(desc) do
+				if d:IsA("IntValue") or d:IsA("NumberValue") then
+					s.vals[d] = d.Value
+				end
+			end
+		end
+	end
+	return s
+end
+
+local function canTrack(s)
+	return next(s.vals) ~= nil or next(s.counts) ~= nil
+end
+
+local function increased(a, b)
+	for inst, v in pairs(b.vals) do
+		local old = a.vals[inst]
+		if old == nil or v > old then return true end
+	end
+	for inst, n in pairs(b.counts) do
+		if n > (a.counts[inst] or 0) then return true end
+	end
+	return false
+end
+
+local function waitConfirm(before)
+	local deadline = os.clock() + CFG_STATE.VERIFY_WINDOW
+	repeat
+		if increased(before, snapshot()) then return true end
+		task.wait(0.1)
+	until os.clock() >= deadline or not active()
+	return false
+end
+
+-- return: "ok" (terkonfirmasi) | "unverified" (terkirim, tak bisa dicek) | "miss" (gagal)
+local function claim()
+	if not R.Claim then return "miss" end
+	local isFunc = R.Claim:IsA("RemoteFunction")
+	local before = snapshot()
+	local tracking = canTrack(before)
+	local deadline = os.clock() + CFG_STATE.CLAIM_TIMEOUT
+	local unverified = false
+
+	for _ = 1, CFG_STATE.CLAIM_ATTEMPTS do
+		if not active() then return "miss" end
+		local ok, res = callRemote(R.Claim)
+		if ok then
+			stats.sent = stats.sent + 1
+			log("claim ->", typeof(res), res)
+			if isFunc and res ~= nil and res ~= false then
+				stats.mode = "Respon server"
+				return "ok"
+			end
+			if isFunc and res == false then
+				return "miss" -- server menolak (belum gigit / tidak ada ikan)
+			end
+			if tracking then
+				if waitConfirm(before) then
+					stats.mode = "Inventori"
+					return "ok"
+				end
+			else
+				unverified = true
+				stats.mode = "Tidak terdeteksi"
+				break
+			end
+		else
+			task.wait(0.2)
+		end
+		if os.clock() > deadline then break end
+	end
+	return unverified and "unverified" or "miss"
+end
+
+local function fishOnce()
+	local cfg = getSpeedProfile()
+
+	if CFG_STATE.AUTO_TP and teleport(false) then
+		task.wait(0.05)
+	end
+	if not active() then return end
+
+	local okBegin, beginRes = callRemote(R.Begin)
+	if not okBegin or not active() then return end
+	if beginRes == false then task.wait(0.3) return end
+
+	callRemote(R.Player)
+	if cfg.ChargeDelay > 0 then
+		task.wait(cfg.ChargeDelay)
+	end
+	if not active() then return end
+
+	local okCast, castRes = callRemote(R.Cast)
+	if not okCast or not active() then return end
+	if castRes == false then task.wait(0.3) return end
+
+	local t = 0
+	while active() and t < cfg.WaitForBite do
+		task.wait(0.1)
+		t = t + 0.1
+	end
+	if not active() then return end
+
+	local result = claim()
+	if result == "ok" then
+		stats.catches = stats.catches + 1
+	elseif result == "unverified" then
+		stats.unverified = stats.unverified + 1
+		if CFG_STATE.COUNT_UNVERIFIED then
+			stats.catches = stats.catches + 1
+		end
+	else
+		stats.misses = stats.misses + 1
+	end
+	task.wait(cfg.ClaimDelay)
+
+	callRemote(R.End)
+	task.wait(cfg.CastEndDelay)
+end
+
+local function startAutoFish(teleportNow)
+	if isRunning then return end
+	isRunning = true
+	env.AutoFish = true
+	refreshToggleUI()
+
+	task.spawn(function()
+		for _ = 1, 50 do
+			if getHRP() then break end
+			task.wait(0.1)
+		end
+		if teleportNow and CFG_STATE.AUTO_TP and not isTraining() then
+			teleport(true)
+			task.wait(0.2)
+		end
+		while active() do
+			local char = player.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			-- jangan memancing / teleport saat sedang training
+			if hum and hum.Health > 0 and not isTraining() then
+				fishOnce()
+			end
+			task.wait(getSpeedProfile().CycleCooldown)
+		end
+		refreshToggleUI()
+	end)
+end
+
+local function stopAutoFish()
+	isRunning = false
+	env.AutoFish = false
+	refreshToggleUI()
+end
+
+-- ===== Auto 2x (tombol Double di TrainingGui) =====
+local function getDouble()
+	local pg = player:FindFirstChild("PlayerGui")
+	local gui = pg and pg:FindFirstChild("TrainingGui")
+	local btn = gui and gui:FindFirstChild("Double")
+	return gui, btn
+end
+
+local netModule
+local function getNet()
+	if netModule ~= nil then return netModule end
+	netModule = false
+	pcall(function()
+		local ps = player:FindFirstChild("PlayerScripts")
+		local m = ps and ps:FindFirstChild("Net", true)
+		if m and m:IsA("ModuleScript") then
+			netModule = require(m)
+		end
+	end)
+	return netModule
+end
+
+local pressMethods = {
+	{ "firesignal", function(btn)
+		if type(firesignal) ~= "function" then error("no firesignal") end
+		firesignal(btn.Activated)
+	end },
+	{ "getconnections", function(btn)
+		if type(getconnections) ~= "function" then error("no getconnections") end
+		for _, c in ipairs(getconnections(btn.Activated)) do
+			c:Fire()
+		end
+	end },
+	{ "Net.fire", function()
+		local net = getNet()
+		if not net or type(net.fire) ~= "function" then error("no Net") end
+		net.fire("DoubleRep")
+	end },
+}
+
+-- dicoba berurutan sampai tombol hilang (tanda game menerima klik)
+local function pressDouble(btn)
+	for _, m in ipairs(pressMethods) do
+		local ok, err = pcall(m[2], btn)
+		log(m[1], ok, err)
+		if ok then
+			task.wait(0.1)
+			if not btn.Visible then
+				stats.doubles = stats.doubles + 1
+				stats.method = m[1]
+				return true
+			end
+		end
+	end
+	return false
+end
+
+task.spawn(function()
+	while alive() do
+		if CFG_STATE.AUTO_DOUBLE then
+			local gui, btn = getDouble()
+			if gui and btn and gui.Enabled and btn.Visible then
+				task.wait(CFG_STATE.DOUBLE_DELAY)
+				if alive() and btn.Visible then
+					if not pressDouble(btn) then
+						task.wait(0.5) -- semua metode gagal, jangan spam
+					end
+				end
+			end
+		end
+		task.wait(0.05)
+	end
+end)
+
+table.insert(connections, player.CharacterAdded:Connect(function(char)
+	char:WaitForChild("HumanoidRootPart", 10)
+	task.wait(0.5)
+	if active() and CFG_STATE.AUTO_TP and not isTraining() then
+		teleport(true)
+	end
+end))
+
+if VirtualUser then
+	table.insert(connections, player.Idled:Connect(function()
+		if CFG_STATE.ANTI_AFK then
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new())
+		end
+	end))
+end
+
+local function enableDrag(handle, target, ignoreButtons)
+	local dragging = false
+	local dragInput = nil
+	local dragStart = Vector3.zero
+	local startPos = target.Position
+
+	local function isIgnored(pos)
+		for _, btn in ipairs(ignoreButtons) do
+			local p = btn.AbsolutePosition
+			local s = btn.AbsoluteSize
+			if pos.X >= p.X and pos.X <= p.X + s.X and pos.Y >= p.Y and pos.Y <= p.Y + s.Y then
+				return true
+			end
+		end
+		return false
+	end
+
+	table.insert(connections, handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			if isIgnored(input.Position) then return end
+			dragging = true
+			dragStart = input.Position
+			startPos = target.Position
+			dragInput = input
+
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end))
+
+	table.insert(connections, handle.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			dragInput = input
+		end
+	end))
+
+	table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+		if dragging and input == dragInput then
+			local delta = input.Position - dragStart
+			target.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
+	end))
+end
+
+local function buildUI()
+	local parentGui = nil
+	if type(gethui) == "function" then
+		pcall(function() parentGui = gethui() end)
+	end
+	if not parentGui then
+		parentGui = player:WaitForChild("PlayerGui")
+	end
+
+	local old = parentGui:FindFirstChild("AutoFishUI_Pro")
+	if old then old:Destroy() end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "AutoFishUI_Pro"
+	gui.ResetOnSpawn = false
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.Parent = parentGui
+
+	local main = Instance.new("Frame")
+	main.Name = "Main"
+	main.Size = UDim2.new(0, 340, 0, 295)
+	main.Position = UDim2.new(0.5, -170, 0.5, -147)
+	main.BackgroundColor3 = Color3.fromRGB(15, 23, 42)
+	main.BorderSizePixel = 0
+	main.Active = true
+	main.Parent = gui
+	Instance.new("UICorner", main).CornerRadius = UDim.new(0, 14)
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(56, 189, 248)
+	stroke.Transparency = 0.65
+	stroke.Thickness = 1.2
+	stroke.Parent = main
+
+	local header = Instance.new("Frame")
+	header.Size = UDim2.new(1, 0, 0, 48)
+	header.BackgroundColor3 = Color3.fromRGB(30, 41, 59)
+	header.BorderSizePixel = 0
+	header.Active = true
+	header.Parent = main
+	Instance.new("UICorner", header).CornerRadius = UDim.new(0, 14)
+
+	local dot = Instance.new("Frame")
+	dot.Size = UDim2.new(0, 10, 0, 10)
+	dot.Position = UDim2.new(0, 14, 0.5, -5)
+	dot.BackgroundColor3 = Color3.fromRGB(148, 163, 184)
+	dot.BorderSizePixel = 0
+	dot.Parent = header
+	Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
+	uiRefs.StatusDot = dot
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -120, 1, 0)
+	title.Position = UDim2.new(0, 32, 0, 0)
+	title.BackgroundTransparency = 1
+	title.Text = "AUTO FISH + TRAINING"
+	title.TextColor3 = Color3.fromRGB(248, 250, 252)
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 14
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Parent = header
+
+	local minBtn = Instance.new("TextButton")
+	minBtn.Size = UDim2.new(0, 30, 0, 28)
+	minBtn.Position = UDim2.new(1, -72, 0.5, -14)
+	minBtn.BackgroundColor3 = Color3.fromRGB(51, 65, 85)
+	minBtn.Text = "-"
+	minBtn.TextColor3 = Color3.fromRGB(226, 232, 240)
+	minBtn.Font = Enum.Font.GothamBold
+	minBtn.TextSize = 16
+	minBtn.Parent = header
+	Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 8)
+
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.Size = UDim2.new(0, 30, 0, 28)
+	closeBtn.Position = UDim2.new(1, -38, 0.5, -14)
+	closeBtn.BackgroundColor3 = Color3.fromRGB(153, 27, 27)
+	closeBtn.Text = "×"
+	closeBtn.TextColor3 = Color3.fromRGB(254, 226, 226)
+	closeBtn.Font = Enum.Font.GothamBold
+	closeBtn.TextSize = 16
+	closeBtn.Parent = header
+	Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 8)
+
+	enableDrag(header, main, { minBtn, closeBtn })
+
+	local tabBar = Instance.new("Frame")
+	tabBar.Size = UDim2.new(1, -24, 0, 32)
+	tabBar.Position = UDim2.new(0, 12, 0, 56)
+	tabBar.BackgroundTransparency = 1
+	tabBar.Parent = main
+
+	local function makeTabBtn(text, xScale)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(0.32, 0, 1, 0)
+		b.Position = UDim2.new(xScale, 0, 0, 0)
+		b.BackgroundColor3 = Color3.fromRGB(30, 41, 59)
+		b.Text = text
+		b.TextColor3 = Color3.fromRGB(203, 213, 225)
+		b.Font = Enum.Font.GothamSemibold
+		b.TextSize = 12
+		b.Parent = tabBar
+		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+		return b
+	end
+
+	local tabMain = makeTabBtn("Kontrol", 0)
+	local tabCfg  = makeTabBtn("Spot & Mode", 0.34)
+	local tabTrain = makeTabBtn("Training", 0.68)
+
+	local body = Instance.new("Frame")
+	body.Size = UDim2.new(1, -24, 1, -100)
+	body.Position = UDim2.new(0, 12, 0, 94)
+	body.BackgroundTransparency = 1
+	body.Parent = main
+
+	local function makePanel(visible)
+		local f = Instance.new("Frame")
+		f.Size = UDim2.fromScale(1, 1)
+		f.BackgroundTransparency = 1
+		f.Visible = visible
+		f.Parent = body
+		return f
+	end
+	local pMain = makePanel(true)
+	local pCfg = makePanel(false)
+	local pTrain = makePanel(false)
+
+	local tabs = { { tabMain, pMain }, { tabCfg, pCfg }, { tabTrain, pTrain } }
+	local function showTab(activeTab)
+		for _, t in ipairs(tabs) do
+			local on = (t[1] == activeTab)
+			t[2].Visible = on
+			t[1].BackgroundColor3 = on and Color3.fromRGB(2, 132, 199) or Color3.fromRGB(30, 41, 59)
+		end
+	end
+	showTab(tabMain)
+	for _, t in ipairs(tabs) do
+		t[1].MouseButton1Click:Connect(function() showTab(t[1]) end)
+	end
+
+	-- ===== Tab Kontrol =====
+	local toggleBtn = Instance.new("TextButton")
+	toggleBtn.Size = UDim2.new(1, 0, 0, 44)
+	toggleBtn.BackgroundColor3 = Color3.fromRGB(71, 85, 105)
+	toggleBtn.Text = "AUTO FISH : OFF"
+	toggleBtn.TextColor3 = Color3.new(1, 1, 1)
+	toggleBtn.Font = Enum.Font.GothamBold
+	toggleBtn.TextSize = 14
+	toggleBtn.Parent = pMain
+	Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 10)
+	uiRefs.ToggleBtn = toggleBtn
+
+	toggleBtn.MouseButton1Click:Connect(function()
+		if active() then stopAutoFish() else startAutoFish(true) end
+	end)
+
+	local statsCard = Instance.new("Frame")
+	statsCard.Size = UDim2.new(1, 0, 0, 84)
+	statsCard.Position = UDim2.new(0, 0, 0, 52)
+	statsCard.BackgroundColor3 = Color3.fromRGB(30, 41, 59)
+	statsCard.Parent = pMain
+	Instance.new("UICorner", statsCard).CornerRadius = UDim.new(0, 10)
+
+	local function makeStatsLabel(parent)
+		local l = Instance.new("TextLabel")
+		l.Size = UDim2.new(1, -16, 1, -12)
+		l.Position = UDim2.new(0, 8, 0, 6)
+		l.BackgroundTransparency = 1
+		l.TextColor3 = Color3.fromRGB(226, 232, 240)
+		l.Font = Enum.Font.Code
+		l.TextSize = 12
+		l.TextXAlignment = Enum.TextXAlignment.Left
+		l.TextYAlignment = Enum.TextYAlignment.Center
+		l.Parent = parent
+		return l
+	end
+	local statsTxt = makeStatsLabel(statsCard)
+
+	local tpNowBtn = Instance.new("TextButton")
+	tpNowBtn.Size = UDim2.new(0.32, 0, 0, 36)
+	tpNowBtn.Position = UDim2.new(0, 0, 1, -36)
+	tpNowBtn.BackgroundColor3 = Color3.fromRGB(51, 65, 85)
+	tpNowBtn.Text = "TP Spot"
+	tpNowBtn.TextColor3 = Color3.new(1, 1, 1)
+	tpNowBtn.Font = Enum.Font.GothamSemibold
+	tpNowBtn.TextSize = 12
+	tpNowBtn.Parent = pMain
+	Instance.new("UICorner", tpNowBtn).CornerRadius = UDim.new(0, 8)
+	tpNowBtn.MouseButton1Click:Connect(function() teleport(true) end)
+
+	local setSpotBtn = Instance.new("TextButton")
+	setSpotBtn.Size = UDim2.new(0.32, 0, 0, 36)
+	setSpotBtn.Position = UDim2.new(0.34, 0, 1, -36)
+	setSpotBtn.BackgroundColor3 = Color3.fromRGB(79, 70, 229)
+	setSpotBtn.Text = "Set Posisi"
+	setSpotBtn.TextColor3 = Color3.new(1, 1, 1)
+	setSpotBtn.Font = Enum.Font.GothamSemibold
+	setSpotBtn.TextSize = 12
+	setSpotBtn.Parent = pMain
+	Instance.new("UICorner", setSpotBtn).CornerRadius = UDim.new(0, 8)
+	setSpotBtn.MouseButton1Click:Connect(function()
+		local hrp = getHRP()
+		if hrp then CFG_STATE.SPOT = hrp.Position end
+	end)
+
+	local respawnBtn = Instance.new("TextButton")
+	respawnBtn.Size = UDim2.new(0.32, 0, 0, 36)
+	respawnBtn.Position = UDim2.new(0.68, 0, 1, -36)
+	respawnBtn.BackgroundColor3 = Color3.fromRGB(190, 60, 60)
+	respawnBtn.Text = "Respawn"
+	respawnBtn.TextColor3 = Color3.new(1, 1, 1)
+	respawnBtn.Font = Enum.Font.GothamSemibold
+	respawnBtn.TextSize = 12
+	respawnBtn.Parent = pMain
+	Instance.new("UICorner", respawnBtn).CornerRadius = UDim.new(0, 8)
+	respawnBtn.MouseButton1Click:Connect(respawn)
+
+	-- ===== Tab Spot
